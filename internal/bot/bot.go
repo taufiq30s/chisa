@@ -46,6 +46,67 @@ func newDialer() *websocket.Dialer {
 	return &dialer
 }
 
+// gatewayDeadAfter is how long the gateway watchdog tolerates the connection
+// being down before restarting the process. discordgo self-detects a dead
+// gateway after ~5 missed heartbeat ACKs (~3.5 min) and a normal reconnect
+// finishes in under a minute, so 10 minutes means roughly two full failed
+// reconnect cycles: definitely stuck, not a transient blip. Exiting lets
+// docker-compose's restart policy recover the bot, which is exactly what a
+// manual restart does today.
+const gatewayDeadAfter = 10 * time.Minute
+
+// wireGatewayLogging routes discordgo's internal logs (reconnect attempts,
+// heartbeat failures, resume errors) into logs/*.txt. Without this they only
+// reach stderr via the standard logger, so gateway errors never show up in
+// the files we actually read.
+func wireGatewayLogging(session *discordgo.Session) {
+	session.LogLevel = discordgo.LogWarning
+	discordgo.Logger = func(msgL, caller int, format string, a ...interface{}) {
+		switch msgL {
+		case discordgo.LogError:
+			utils.ErrorLog.Printf("[DG] "+format, a...)
+		case discordgo.LogWarning:
+			utils.WarningLog.Printf("[DG] "+format, a...)
+		default:
+			utils.InfoLog.Printf("[DG] "+format, a...)
+		}
+	}
+}
+
+// checkGateway advances the watchdog state: ready sessions reset the timer,
+// a fresh outage starts it, and an outage older than gatewayDeadAfter flags
+// the process for exit.
+func checkGateway(ready bool, downSince, now time.Time) (time.Time, bool) {
+	if ready {
+		return time.Time{}, false
+	}
+	if downSince.IsZero() {
+		return now, false
+	}
+	if now.Sub(downSince) >= gatewayDeadAfter {
+		return downSince, true
+	}
+	return downSince, false
+}
+
+// watchGateway exits the process when the gateway has been down for
+// gatewayDeadAfter. discordgo's reconnect loop retries forever, so a
+// half-open connection or persistently failing Open() leaves the process
+// alive but the bot dead on Discord — the container stays "running" and the
+// restart policy never fires. Exiting is the only way to hand recovery back
+// to Docker.
+func (chisa *Bot) watchGateway() {
+	downSince := time.Time{}
+	for {
+		var exit bool
+		downSince, exit = checkGateway(chisa.Session.DataReady, downSince, time.Now())
+		if exit {
+			utils.ErrorLog.Fatalf("gateway down for %v, exiting for docker restart\n", time.Since(downSince).Round(time.Minute))
+		}
+		time.Sleep(30 * time.Second)
+	}
+}
+
 func (chisa *Bot) Start(token string, guildId string) {
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -61,6 +122,16 @@ func (chisa *Bot) Start(token string, guildId string) {
 
 		utils.InfoLog.Println("Connecting to discord...")
 		session.Dialer = newDialer()
+		wireGatewayLogging(session)
+		session.AddHandler(func(s *discordgo.Session, _ *discordgo.Connect) {
+			utils.InfoLog.Println("Gateway connected")
+		})
+		session.AddHandler(func(s *discordgo.Session, _ *discordgo.Disconnect) {
+			utils.WarningLog.Println("Gateway disconnected")
+		})
+		session.AddHandler(func(s *discordgo.Session, _ *discordgo.Resumed) {
+			utils.InfoLog.Println("Gateway resumed")
+		})
 		err = session.Open()
 		if err != nil {
 			utils.ErrorLog.Fatalf("Failed to open connection: %s\n", err)
@@ -70,6 +141,8 @@ func (chisa *Bot) Start(token string, guildId string) {
 		chisa.Session = session
 	}()
 	wg.Wait()
+
+	go chisa.watchGateway()
 
 	go func() {
 		utils.InfoLog.Println("Creating Cron Job...")
