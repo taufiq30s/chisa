@@ -1,7 +1,7 @@
 services:
   redis:
     container_name: chisa-redis
-    image: redis:7-alpine
+    image: redis:alpine
     restart: unless-stopped
     networks:
       - chisa-net
